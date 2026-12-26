@@ -1,0 +1,164 @@
+name: sheng 8GB macOS 27.3
+on:
+  push:
+    branches: ['ci/sheng-8g-64g']
+    paths: ['.github/workflows/sheng-8g.yml']
+permissions:
+  contents: read
+concurrency:
+  group: sheng-8g-64g
+  cancel-in-progress: true
+jobs:
+  boot:
+    if: github.repository == 'qjiaqq/UniXNU-sheng' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 350
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '12'
+      UNIXNU_DATA_GIB: '64'
+    steps:
+      - name: Check runner
+        run: |
+          df -h .
+          uname -m
+          test "$(uname -m)" = arm64
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 57c106525f340cb869d4f6f98501bc7a1fcbc054
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ef97191f9624513d043f72de91f778d8e3f4f3d3
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+          submodules: false
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang age
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Package 8 GiB boot and new 64 GiB Data
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$RUNNER_TEMP/installation"
+          mkdir -p "$out"
+          UNIXNU_LAB_PASSWORD=$(openssl rand -hex 12)
+          UNIXNU_UNIQUE_CHIP_ID=$(openssl rand -hex 4)
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          echo "::add-mask::$UNIXNU_UNIQUE_CHIP_ID"
+          export UNIXNU_LAB_PASSWORD UNIXNU_UNIQUE_CHIP_ID
+          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > "$out/initial-password.txt"
+          printf '%s\n' "$UNIXNU_UNIQUE_CHIP_ID" > "$out/platform-id.txt"
+          work=../UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          test ! -e "$work/runtime/data.dbr"
+          df -h .
+          scripts/package.sh --os macos --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          cp "$work"/boot/boot-8gb.img "$work"/package.manifest.json "$work"/runtime/{data.dbr,inputs.json} "$out/"
+          cd "$out"
+          python3 - <<'PY'
+          import pathlib, struct, hashlib, json
+          m=json.loads(pathlib.Path('package.manifest.json').read_text())
+          assert m['device']=='sheng' and m['configuration']=='sheng_macos_defconfig'
+          assert m['os_profile']=='macos-27.3-26C5035r'
+          with open('data.dbr','rb') as f:
+              assert struct.unpack('<8sIIQ',f.read(24))==(b'DBRDISK1',1,4096,64<<30)
+          for file,digest in [('boot-8gb.img',m['outputs']['boot.img']['sha256']),('data.dbr',m['runtime']['inputs']['data_ramdisk'])]:
+              with open(file,'rb') as f:
+                  assert hashlib.file_digest(f,'sha256').hexdigest()==digest
+          PY
+          tar -cf - boot-8gb.img data.dbr inputs.json package.manifest.json initial-password.txt platform-id.txt | age -r age1pqy69msf0v9cqg20898mea7qlp72ta3eppe8khw0zlhm3ahcmcqsyc86cq -o "$GITHUB_WORKSPACE/sheng.tar.age"
+          shasum -a 256 "$GITHUB_WORKSPACE/sheng.tar.age"
+      - name: Encrypted installation files
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-8g-64g-encrypted
+          path: sheng.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
