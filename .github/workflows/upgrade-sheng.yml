@@ -1,0 +1,199 @@
+name: Sheng v1.1.0 macOS 27.3 upgrade
+on:
+  push:
+    branches: ['ci/sheng-110-8g-upgrade']
+    paths: ['.github/workflows/upgrade-sheng.yml']
+permissions:
+  contents: read
+concurrency:
+  group: sheng-110-8g-upgrade
+  cancel-in-progress: true
+jobs:
+  boot:
+    if: github.repository == 'qjiaqq/UniXNU-sheng' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '12'
+      UNIXNU_DATA_GIB: '64'
+    steps:
+      - name: Check runner
+        run: |
+          df -h .
+          uname -m
+          test "$(uname -m)" = arm64
+      - name: Prepare one-use recipient
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          brew install age
+          age-keygen -o "$RUNNER_TEMP/session-key"
+          age-keygen -y "$RUNNER_TEMP/session-key" > "$RUNNER_TEMP/recipient.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recipient-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recipient.txt
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: f9d82c2b3be6e389939aa3fb9094ac328827cbf7
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 45d3308c932cc32ee3b604900ed4e347a4ba59d1
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 19d7e705ad716b3659908a7bc2eb7536de0b65e0
+          path: NativeMetal
+          submodules: false
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Receive original encrypted installation seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          input="$RUNNER_TEMP/upgrade"
+          mkdir -p "$input"
+          cd "$input"
+          git init -q --bare input.git
+          ref="refs/heads/ci/seed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for i in {1..120}; do
+            if git -C input.git fetch --quiet --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$ref" 2>/dev/null; then break; fi
+            sleep 10
+          done
+          git -C input.git show FETCH_HEAD:seed.age > seed.age
+          age -d -i "$RUNNER_TEMP/session-key" -o input.tar seed.age
+          python3 - <<'PY'
+          import hashlib, pathlib, re, tarfile
+          with tarfile.open('input.tar','r:') as t:
+              assert t.getnames()==['data.dbr','platform-id.txt']
+              seed=t.extractfile('data.dbr').read()
+              chip=t.extractfile('platform-id.txt').read().strip()
+          assert hashlib.sha256(seed).hexdigest()=='656b286f77cc419bcb7662c162f5d0790be6003124ea67f0fe977100d7c91155'
+          assert re.fullmatch(rb'[0-9a-f]{8}',chip)
+          pathlib.Path('data.dbr').write_bytes(seed)
+          pathlib.Path('platform-id.txt').write_bytes(chip+b'\n')
+          PY
+          rm -f "$RUNNER_TEMP/session-key" input.tar
+      - name: Package 8 GiB boot with existing 64 GiB Data
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          input="$RUNNER_TEMP/upgrade"
+          export UNIXNU_UNIQUE_CHIP_ID="$(cat "$input/platform-id.txt")"
+          echo "::add-mask::$UNIXNU_UNIQUE_CHIP_ID"
+          out="$RUNNER_TEMP/installation"
+          mkdir -p "$out"
+          work=../UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          df -h .
+          scripts/package.sh --os macos --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --data-ramdisk "$input/data.dbr"
+          cp "$work"/boot/boot-8gb.img "$work"/package.manifest.json "$input"/platform-id.txt "$out/"
+          cd "$out"
+          python3 - <<'PY'
+          import pathlib, hashlib, json
+          m=json.loads(pathlib.Path('package.manifest.json').read_bytes())
+          assert m['device']=='sheng' and m['configuration']=='sheng_macos_defconfig'
+          assert m['os_profile']=='macos-27.3-26C5035r'
+          assert m['runtime']['inputs']['data_ramdisk']=='656b286f77cc419bcb7662c162f5d0790be6003124ea67f0fe977100d7c91155'
+          assert 'data-reset=1' not in m['kernel_command_line']
+          assert hashlib.sha256(pathlib.Path('boot-8gb.img').read_bytes()).hexdigest()==m['outputs']['boot.img']['sha256']
+          PY
+          tar -cf - boot-8gb.img package.manifest.json platform-id.txt | age -r age1pqy69msf0v9cqg20898mea7qlp72ta3eppe8khw0zlhm3ahcmcqsyc86cq -o "$GITHUB_WORKSPACE/upgrade.tar.age"
+          shasum -a 256 "$GITHUB_WORKSPACE/upgrade.tar.age"
+      - name: Encrypted upgrade
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-110-${{ github.run_id }}-${{ github.run_attempt }}
+          path: upgrade.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
